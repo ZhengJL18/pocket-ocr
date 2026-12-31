@@ -31,16 +31,35 @@
   - 每页可暂停 / 继续 / 重试失败页；遇到 429 额度用尽或 401 令牌失效自动暂停并提示，已完成的页保留；删除任务会停掉该任务的在飞处理并清理本地文件
   - 也可从文件管理器「分享 → 掌上OCR」把 PDF 直接送进批量识别
 
-## 构建
+## 构建与签名
 
-仓库已配好 `.github/workflows/build.yml`：推送到 `main` 自动构建并上传 artifact；打 `v*` 标签会自动创建 GitHub Release 并附上 `app-debug.apk`（debug 签名，可直接侧载安装）。
+仓库已配好 `.github/workflows/build.yml`：推送到 `main` 自动构建并上传 artifact；打 `v*` 标签会自动创建 GitHub Release 并附上 `app-release.apk`。
+
+**固定签名（v1.3.0+）**：CI 使用固定的 release 密钥给 APK 签名，后续版本可以直接覆盖安装，不会因签名不同而装不上。密钥不进仓库，存在 GitHub Actions Secrets 里：
+
+| Secret | 内容 |
+| --- | --- |
+| `KEYSTORE_BASE64` | release keystore（PKCS12）的 base64 |
+| `KEYSTORE_PASSWORD` | keystore 密码（key 密码与 store 密码相同） |
+| `KEY_ALIAS` | `pocketocr` |
+
+- 证书主体：`CN=PocketOCR, O=ZhengJL18, OU=pocket-ocr`；有效期 30 年
+- 证书 SHA-256：`7B:16:0B:FA:87:38:50:80:65:3F:1F:1E:85:9F:25:0C:45:0E:E1:1C:71:C0:C8:25:A0:F9:FB:58:03:CF:13:79`
+- 密钥备份只保存在本机 `~/.pocketocr/`（`pocketocr-release.p12` 与密码文件），**丢失后无法再发布可覆盖升级的版本**
+- 构建时会自动 `apksigner verify --print-certs` 并打印实际签名证书，可在 Actions 日志里核对指纹
+- v1.2.0 及更早是每次随机的 debug 签名，换成固定签名后**首次安装 v1.3.0 需要先卸载旧版**（旧版里的批量任务数据会一并清掉，未跑完的先导出）；之后升级不用再卸载
 
 本地构建（可选）：
 
 ```bash
 # 需要 JDK 17 + Android SDK（platform 34）
-gradle :app:assembleDebug
-# 产物：app/build/outputs/apk/debug/app-debug.apk
+# 不设环境变量时构建的是未签名 release（不能直接安装）；设了才签名
+export RELEASE_STORE_FILE=~/.pocketocr/pocketocr-release.p12
+export RELEASE_STORE_PASSWORD=$(cat ~/.pocketocr/pocketocr-release-password.txt)
+export RELEASE_KEY_ALIAS=pocketocr
+export RELEASE_KEY_PASSWORD="$RELEASE_STORE_PASSWORD"
+gradle :app:assembleRelease
+# 产物：app/build/outputs/apk/release/app-release.apk
 ```
 
 ## 大文件 / 电子课本批量识别

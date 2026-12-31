@@ -27,14 +27,38 @@ jobs:
         with:
           gradle-version: '8.7'
 
-      - name: Assemble debug APK
-        run: gradle :app:assembleDebug --no-daemon --stacktrace
+      - name: Decode release keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "::error::KEYSTORE_BASE64 secret 未设置，无法进行固定签名"
+            exit 1
+          fi
+          printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.p12"
+          keytool -list -keystore "$RUNNER_TEMP/release.p12" -storetype PKCS12 \
+            -storepass "$KEYSTORE_PASSWORD" > /dev/null
+          echo "keystore decoded"
+
+      - name: Assemble release APK (fixed signing)
+        env:
+          RELEASE_STORE_FILE: ${{ runner.temp }}/release.p12
+          RELEASE_STORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: gradle :app:assembleRelease --no-daemon --stacktrace
+
+      - name: Verify APK signature
+        run: |
+          APKSIGNER=$(ls -d "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
+          "$APKSIGNER" verify --verbose --print-certs app/build/outputs/apk/release/app-release.apk
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: pocket-ocr-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: app/build/outputs/apk/release/app-release.apk
 
       - name: Attach APK to GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
@@ -42,8 +66,9 @@ jobs:
         with:
           name: 掌上OCR ${{ github.ref_name }}
           body: |
-            在线 OCR 安卓客户端（约 1–2 MB）
+            在线 OCR 安卓客户端（约 2 MB，固定签名，可覆盖升级）
             - 单张：拍照 / 相册 / 其他 App 分享图片导入，结果可复制、分享、直接选中
             - 引擎：PaddleOCR 官方在线（AI Studio 访问令牌）/ ocr.space 极速识别 / 百度智能云 OCR
             - 批量（v1.2.0+）：选整本 PDF 电子课本或多张图片，手机本地逐页渲染拆块、多路并发提交、断点续跑、通知栏进度、拼回 full.md / full.txt / meta.json 并导出
-          files: app/build/outputs/apk/debug/app-debug.apk
+            - 签名（v1.3.0+）：固定 release 签名，后续版本可直接覆盖安装（v1.2.0 及更早为临时 debug 签名，需先卸载一次）
+          files: app/build/outputs/apk/release/app-release.apk
