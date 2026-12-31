@@ -1,0 +1,50 @@
+name: Build APK
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Assemble debug APK
+        run: gradle :app:assembleDebug --no-daemon --stacktrace
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pocket-ocr-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Attach APK to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: 掌上OCR ${{ github.ref_name }}
+          body: |
+            在线 OCR 安卓客户端（约 1 MB）
+            - 拍照 / 相册 / 其他 App 分享图片导入
+            - 引擎 1：ocr.space 极速识别，演示 Key 开箱即用
+            - 引擎 2：百度智能云 OCR 高精度（填自己的 AK/SK）
+            - 结果可复制、分享、直接选中
+          files: app/build/outputs/apk/debug/app-debug.apk
