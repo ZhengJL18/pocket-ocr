@@ -264,6 +264,9 @@ def print_to_pdf(html_path, pdf_path, browser, wait_ms=180000):
     ]
     if os.environ.get("OCRPDF_VERBOSE"):
         print("  ", " ".join(cmd[:6]), "...", html_path.name)
+    # 云容器/服务器常以 root 运行：Chrome 不加 --no-sandbox 会直接启动失败
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        cmd[1:1] = ["--no-sandbox", "--disable-dev-shm-usage"]
     try:
         r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=max(120, wait_ms / 1000 + 300))
     finally:
