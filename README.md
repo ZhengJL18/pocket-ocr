@@ -41,10 +41,34 @@ gradle :app:assembleDebug
 # 产物：app/build/outputs/apk/debug/app-debug.apk
 ```
 
+## 大文件 / 电子课本批量识别（PC 端并发，不用手机挂着）
+
+`tools/paddle_batch_ocr.py`：把 PDF/图片目录在电脑上拆块 → 并发提交 PaddleOCR 官方在线任务 → 轮询 → 下载 JSONL → 重新编排。
+
+```bash
+pip install -r tools/requirements.txt        # requests / pypdf / pillow
+# 令牌：写到 ~/.paddleocr/token.txt（一行，仅本机），或设置环境变量 PADDLEOCR_ACCESS_TOKEN
+python tools/paddle_batch_ocr.py 课本.pdf -o out/课本
+python tools/paddle_batch_ocr.py 课本.pdf --model PP-OCRv6 --workers 4 --pages 1-120
+python tools/paddle_batch_ocr.py 扫描目录/ -o out/扫图
+python tools/paddle_batch_ocr.py 课本.pdf --plan      # 只拆分看计划，不联网
+python tools/paddle_batch_ocr.py --selftest           # 离线自测
+```
+
+- 默认模型 `PaddleOCR-VL-1.8`（文档解析，输出 Markdown，含公式/表格结构，适合教材入库）；`--model PP-OCRv6` 则只取文字行
+- 拆块：单文件 ≤ `--chunk-mb`(40MB) 且 ≤ `--chunk-pages`(200 页)；图片目录按 1 图 1 任务
+- 并发：`--workers` 个任务同时在飞（默认 4）；HTTP 503/504/断连自动指数退避重试；429 额度用尽则优雅停下（已拿到的页仍会编排）
+- 断点续跑：`state.json` 记录每块 jobId 与状态；重跑同命令时已完成块跳过、已提交块继续轮询、失败块重新提交
+- 产出：`out/<名>/pages/pNNNN.md`（逐页）、`full.md`（带 `<!-- page N -->` 锚点）、`full.txt`（去 Markdown 标记的纯文本）、`meta.json`（页数、缺失页、失败块、耗时）
+- 配额：每模型每日约 3000 页，超了用 `--pages` 分批、次日重跑自动续
+
 ## 结构
 
 ```
 app/src/main/java/xyz/zjl/pocketocr/
   MainActivity.java   界面与交互（纯代码构建界面）
-  OcrClient.java      ocr.space / 百度 OCR 的 HTTP 调用与图片压缩
+  OcrClient.java      PaddleOCR 官方在线 / ocr.space / 百度 OCR 的 HTTP 调用与图片压缩
+tools/
+  paddle_batch_ocr.py PC 端大文件并发批处理（拆 PDF、并发任务、断点续跑、重新编排）
+  requirements.txt
 ```
