@@ -538,6 +538,14 @@ public class MainActivity extends Activity {
     }
 
     private String engineLabel(String engine) {
+        if (OcrClient.ENGINE_PADDLE.equals(engine)) {
+            boolean ready = !prefs.getString("paddle_token", "").trim().isEmpty();
+            String model = prefs.getString("paddle_model", "").trim();
+            if (model.isEmpty()) {
+                model = "PP-OCRv6";
+            }
+            return "PaddleOCR 官方在线（" + model + "）" + (ready ? "" : " · 未填访问令牌");
+        }
         if (OcrClient.ENGINE_BAIDU.equals(engine)) {
             boolean ready = !prefs.getString("baidu_ak", "").trim().isEmpty()
                     && !prefs.getString("baidu_sk", "").trim().isEmpty();
@@ -634,17 +642,37 @@ public class MainActivity extends Activity {
 
         box.addView(fieldLabel("识别引擎"));
         RadioGroup rg = new RadioGroup(this);
+        RadioButton rbPaddle = new RadioButton(this);
+        rbPaddle.setId(View.generateViewId());
+        rbPaddle.setText("PaddleOCR 官方在线（AI Studio 访问令牌）");
         RadioButton rbSpeed = new RadioButton(this);
         rbSpeed.setId(View.generateViewId());
         rbSpeed.setText("极速识别（ocr.space · 开箱即用）");
         RadioButton rbBaidu = new RadioButton(this);
         rbBaidu.setId(View.generateViewId());
         rbBaidu.setText("百度智能云 OCR（高精度 · 需 AK/SK）");
+        rg.addView(rbPaddle);
         rg.addView(rbSpeed);
         rg.addView(rbBaidu);
-        boolean isBaidu = OcrClient.ENGINE_BAIDU.equals(prefs.getString("engine", OcrClient.ENGINE_OCRSPACE));
-        rg.check(isBaidu ? rbBaidu.getId() : rbSpeed.getId());
+        String savedEngine = prefs.getString("engine", OcrClient.ENGINE_OCRSPACE);
+        RadioButton savedRb = rbSpeed;
+        if (OcrClient.ENGINE_PADDLE.equals(savedEngine)) {
+            savedRb = rbPaddle;
+        } else if (OcrClient.ENGINE_BAIDU.equals(savedEngine)) {
+            savedRb = rbBaidu;
+        }
+        rg.check(savedRb.getId());
         box.addView(rg);
+
+        box.addView(fieldLabel("AI Studio 访问令牌（在 aistudio.baidu.com/usercenter/token 复制；PaddleOCR 官方在线服务用它鉴权。令牌只保存在本机，不会上传到别处）"));
+        EditText etPaddleToken = makeField(prefs.getString("paddle_token", ""), "粘贴 AI Studio 访问令牌", true);
+        box.addView(etPaddleToken);
+
+        box.addView(fieldLabel("PaddleOCR 模型（PP-OCRv6 默认；也可填 PP-OCRv5、PaddleOCR-VL-1.8 等文档解析模型）"));
+        String savedModel = prefs.getString("paddle_model", "").trim();
+        EditText etPaddleModel = makeField(savedModel, "PP-OCRv6", false);
+        etPaddleModel.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
+        box.addView(etPaddleModel);
 
         box.addView(fieldLabel("ocr.space API Key（留空则用演示 Key，有频率限制仅供测试；免费个人 Key 在 ocr.space/ocrapi/freekey 申请）"));
         EditText etKey = makeField(prefs.getString("ocrspace_key", ""), "留空 = 演示 Key", false);
@@ -663,9 +691,20 @@ public class MainActivity extends Activity {
                 .setTitle("识别设置")
                 .setView(sv)
                 .setPositiveButton("保存", (d, w) -> {
-                    boolean useBaidu = rg.getCheckedRadioButtonId() == rbBaidu.getId();
+                    String engine = OcrClient.ENGINE_OCRSPACE;
+                    if (rg.getCheckedRadioButtonId() == rbPaddle.getId()) {
+                        engine = OcrClient.ENGINE_PADDLE;
+                    } else if (rg.getCheckedRadioButtonId() == rbBaidu.getId()) {
+                        engine = OcrClient.ENGINE_BAIDU;
+                    }
+                    String model = etPaddleModel.getText().toString().trim();
+                    if (model.isEmpty()) {
+                        model = "PP-OCRv6";
+                    }
                     prefs.edit()
-                            .putString("engine", useBaidu ? OcrClient.ENGINE_BAIDU : OcrClient.ENGINE_OCRSPACE)
+                            .putString("engine", engine)
+                            .putString("paddle_token", etPaddleToken.getText().toString().trim())
+                            .putString("paddle_model", model)
                             .putString("ocrspace_key", etKey.getText().toString().trim())
                             .putString("baidu_ak", etAk.getText().toString().trim())
                             .putString("baidu_sk", etSk.getText().toString().trim())

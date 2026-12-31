@@ -16,6 +16,8 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLEncoder;
+import java.util.ArrayList;
+import java.util.List;
 
 /**
  * 在线 OCR 客户端：ocr.space（默认，开箱即用）与百度智能云文字识别（高精度，PaddleOCR 同源云服务）。
@@ -27,16 +29,236 @@ final class OcrClient {
 
     static final String ENGINE_OCRSPACE = "ocrspace";
     static final String ENGINE_BAIDU = "baidu";
+    static final String ENGINE_PADDLE = "paddle";
     static final String DEMO_KEY = "helloworld";
+
+    /** PaddleOCR 官方在线服务（AI Studio 访问令牌 = Bearer token） */
+    private static final String PADDLE_JOB_URL = "https://paddleocr.aistudio-app.com/api/v2/ocr/jobs";
+    private static final String PADDLE_DEFAULT_MODEL = "PP-OCRv6";
+    private static final int POLL_INTERVAL_MS = 2000;
+    private static final int POLL_TIMEOUT_MS = 180000;
 
     private static final int CONNECT_TIMEOUT_MS = 20000;
     private static final int READ_TIMEOUT_MS = 90000;
 
     static String recognize(Bitmap bmp, String engine, SharedPreferences prefs) throws Exception {
+        if (ENGINE_PADDLE.equals(engine)) {
+            return paddleOcr(bmp, prefs);
+        }
         if (ENGINE_BAIDU.equals(engine)) {
             return baiduOcr(bmp, prefs);
         }
         return ocrSpace(bmp, prefs);
+    }
+
+    // ---------------------------------------------------------------- PaddleOCR 官方在线服务
+
+    private static String paddleOcr(Bitmap bmp, SharedPreferences prefs) throws Exception {
+        String token = prefs.getString("paddle_token", "").trim();
+        if (token.isEmpty()) {
+            throw new IOException("请先在「设置」中填写 AI Studio 访问令牌（aistudio.baidu.com/usercenter/token）");
+        }
+        String model = prefs.getString("paddle_model", "").trim();
+        if (model.isEmpty()) {
+            model = PADDLE_DEFAULT_MODEL;
+        }
+        String bearer = "Bearer " + token;
+        byte[] jpeg = compressJpeg(bmp, 2000, 3 * 1024 * 1024);
+
+        // 1. 提交任务（multipart：model / optionalPayload / file）
+        String submit = postMultipart(
+                PADDLE_JOB_URL,
+                bearer,
+                new String[][]{
+                        {"model", model},
+                        {"optionalPayload", "{}"}
+                },
+                "file", "image.jpg", "image/jpeg", jpeg);
+        JSONObject sroot = new JSONObject(submit);
+        int scode = sroot.optInt("code", 0);
+        if (scode != 0) {
+            throw new IOException("PaddleOCR 提交失败：" + paddleMsg(sroot));
+        }
+        JSONObject sdata = sroot.optJSONObject("data");
+        String jobId = sdata == null ? "" : sdata.optString("jobId", "");
+        if (jobId.isEmpty()) {
+            throw new IOException("PaddleOCR 未返回任务 ID");
+        }
+
+        // 2. 轮询任务状态：pending → running → done / failed
+        long deadline = System.currentTimeMillis() + POLL_TIMEOUT_MS;
+        String jsonUrl = "";
+        while (true) {
+            if (System.currentTimeMillis() > deadline) {
+                throw new IOException("PaddleOCR 识别超时（任务排队或处理过久），请稍后重试");
+            }
+            try {
+                Thread.sleep(POLL_INTERVAL_MS);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                throw new IOException("已取消");
+            }
+            String poll = httpGet(PADDLE_JOB_URL + "/" + urlEncode(jobId), bearer);
+            JSONObject proot = new JSONObject(poll);
+            int pcode = proot.optInt("code", 0);
+            if (pcode != 0) {
+                throw new IOException("PaddleOCR 查询任务失败：" + paddleMsg(proot));
+            }
+            JSONObject pdata = proot.optJSONObject("data");
+            if (pdata == null) {
+                throw new IOException("PaddleOCR 查询任务返回异常");
+            }
+            String state = pdata.optString("state", "");
+            if ("done".equals(state)) {
+                JSONObject ru = pdata.optJSONObject("resultUrl");
+                jsonUrl = ru == null ? "" : ru.optString("jsonUrl", "");
+                break;
+            }
+            if ("failed".equals(state)) {
+                throw new IOException("PaddleOCR 任务失败：" + pdata.optString("errorMsg", "未知原因"));
+            }
+        }
+        if (jsonUrl.isEmpty()) {
+            throw new IOException("PaddleOCR 任务完成但未返回结果地址");
+        }
+
+        // 3. 下载 JSONL 结果（每行一页）并提取文字
+        String jsonl = httpGet(jsonUrl, null);
+        String text = extractPaddleText(jsonl);
+        if (text.isEmpty()) {
+            throw new IOException("未识别到文字，换一张更清晰的图片试试");
+        }
+        return text;
+    }
+
+    private static String paddleMsg(JSONObject root) {
+        String msg = root.optString("msg", "");
+        int code = root.optInt("code", 0);
+        if (msg.isEmpty()) {
+            return "错误码 " + code;
+        }
+        return msg + "（code " + code + "）";
+    }
+
+    /**
+     * 从 JSONL 结果里提取文字。PP-OCR 系列：result.ocrResults[].prunedResult.rec_texts；
+     * PaddleOCR-VL 等文档解析模型：result.layoutParsingResults[].markdown.text。
+     */
+    private static String extractPaddleText(String jsonl) {
+        List<JSONObject> pages = new ArrayList<>();
+        for (String line : jsonl.split("\n")) {
+            String t = line.trim();
+            if (t.isEmpty()) {
+                continue;
+            }
+            try {
+                JSONObject obj = new JSONObject(t);
+                Object res = obj.opt("result");
+                if (res instanceof JSONObject) {
+                    pages.add((JSONObject) res);
+                } else {
+                    pages.add(obj);
+                }
+            } catch (Exception ignore) {
+                // 跳过无法解析的行
+            }
+        }
+        List<String> texts = new ArrayList<>();
+        for (JSONObject page : pages) {
+            collectRecTexts(page, texts);
+        }
+        if (texts.isEmpty()) {
+            for (JSONObject page : pages) {
+                collectMarkdown(page, texts);
+            }
+        }
+        StringBuilder sb = new StringBuilder();
+        for (String s : texts) {
+            String v = s == null ? "" : s.trim();
+            if (v.isEmpty()) {
+                continue;
+            }
+            if (sb.length() > 0) {
+                sb.append('\n');
+            }
+            sb.append(v);
+        }
+        return sb.toString();
+    }
+
+    private static void collectRecTexts(Object node, List<String> out) {
+        if (node == null || node == JSONObject.NULL) {
+            return;
+        }
+        if (node instanceof JSONObject) {
+            JSONObject o = (JSONObject) node;
+            Object rt = o.opt("rec_texts");
+            if (rt instanceof JSONArray) {
+                JSONArray a = (JSONArray) rt;
+                for (int i = 0; i < a.length(); i++) {
+                    Object item = a.opt(i);
+                    if (item instanceof String) {
+                        out.add((String) item);
+                    }
+                }
+            }
+            java.util.Iterator<String> it = o.keys();
+            while (it.hasNext()) {
+                String k = it.next();
+                if ("rec_texts".equals(k)) {
+                    continue;
+                }
+                Object v = o.opt(k);
+                if (v instanceof String && ((String) v).startsWith("{")) {
+                    try {
+                        collectRecTexts(new JSONObject((String) v), out);
+                        continue;
+                    } catch (Exception ignore) {
+                        // 不是 JSON 字符串，忽略
+                    }
+                }
+                if (v instanceof JSONObject || v instanceof JSONArray) {
+                    collectRecTexts(v, out);
+                }
+            }
+        } else if (node instanceof JSONArray) {
+            JSONArray a = (JSONArray) node;
+            for (int i = 0; i < a.length(); i++) {
+                collectRecTexts(a.opt(i), out);
+            }
+        }
+    }
+
+    private static void collectMarkdown(Object node, List<String> out) {
+        if (node == null || node == JSONObject.NULL) {
+            return;
+        }
+        if (node instanceof JSONObject) {
+            JSONObject o = (JSONObject) node;
+            JSONObject md = o.optJSONObject("markdown");
+            if (md != null) {
+                String text = md.optString("text", "");
+                if (!text.trim().isEmpty()) {
+                    out.add(text);
+                }
+            }
+            java.util.Iterator<String> it = o.keys();
+            while (it.hasNext()) {
+                String k = it.next();
+                if ("markdown".equals(k)) {
+                    continue;
+                }
+                Object v = o.opt(k);
+                if (v instanceof JSONObject || v instanceof JSONArray) {
+                    collectMarkdown(v, out);
+                }
+            }
+        } else if (node instanceof JSONArray) {
+            JSONArray a = (JSONArray) node;
+            for (int i = 0; i < a.length(); i++) {
+                collectMarkdown(a.opt(i), out);
+            }
+        }
     }
 
     // ---------------------------------------------------------------- ocr.space
@@ -49,6 +271,7 @@ final class OcrClient {
         byte[] jpeg = compressJpeg(bmp, 1600, 880 * 1024);
         String resp = postMultipart(
                 "https://api.ocr.space/parse/image",
+                null,
                 new String[][]{
                         {"apikey", key},
                         {"language", "chs"},
@@ -245,7 +468,7 @@ final class OcrClient {
         return readResponse(conn);
     }
 
-    private static String postMultipart(String url, String[][] fields, String fileField,
+    private static String postMultipart(String url, String bearer, String[][] fields, String fileField,
                                         String fileName, String mime, byte[] fileBytes) throws Exception {
         String boundary = "----PocketOCR" + System.currentTimeMillis();
         ByteArrayOutputStream body = new ByteArrayOutputStream();
@@ -271,9 +494,25 @@ final class OcrClient {
         conn.setRequestProperty("Content-Type", "multipart/form-data; boundary=" + boundary);
         conn.setRequestProperty("Accept", "application/json");
         conn.setRequestProperty("User-Agent", "PocketOCR/1.0");
+        if (bearer != null && !bearer.isEmpty()) {
+            conn.setRequestProperty("Authorization", bearer);
+        }
         conn.setFixedLengthStreamingMode(bytes.length);
         try (OutputStream os = conn.getOutputStream()) {
             os.write(bytes);
+        }
+        return readResponse(conn);
+    }
+
+    private static String httpGet(String url, String bearer) throws Exception {
+        HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
+        conn.setRequestMethod("GET");
+        conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
+        conn.setReadTimeout(READ_TIMEOUT_MS);
+        conn.setRequestProperty("Accept", "application/json, text/plain, */*");
+        conn.setRequestProperty("User-Agent", "PocketOCR/1.0");
+        if (bearer != null && !bearer.isEmpty()) {
+            conn.setRequestProperty("Authorization", bearer);
         }
         return readResponse(conn);
     }
@@ -285,6 +524,24 @@ final class OcrClient {
         conn.disconnect();
         if (code < 200 || code >= 300) {
             String snippet = text.length() > 240 ? text.substring(0, 240) : text;
+            if (code == 401 || code == 403) {
+                throw new IOException("鉴权失败（HTTP " + code + "）：访问令牌无效或无权限");
+            }
+            if (code == 429) {
+                throw new IOException("请求被限流或今日免费额度已用完（HTTP 429）");
+            }
+            if (code == 413) {
+                throw new IOException("文件太大（HTTP 413）");
+            }
+            if (code == 422) {
+                throw new IOException("请求参数错误（HTTP 422）" + (snippet.isEmpty() ? "" : "：" + snippet));
+            }
+            if (code == 503) {
+                throw new IOException("服务繁忙，请稍后再试（HTTP 503）");
+            }
+            if (code == 504) {
+                throw new IOException("服务处理超时（HTTP 504），请稍后再试");
+            }
             throw new IOException("HTTP " + code + (snippet.isEmpty() ? "" : "：" + snippet));
         }
         return text;

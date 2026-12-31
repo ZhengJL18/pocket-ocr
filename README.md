@@ -8,8 +8,17 @@
 
 | 引擎 | 说明 | 需要什么 |
 | --- | --- | --- |
+| PaddleOCR 官方在线 | 官方托管 API `https://paddleocr.aistudio-app.com/api/v2/ocr/jobs`（v2 异步任务：提交 → 轮询 → 取 JSONL 结果），默认模型 `PP-OCRv6`，可改 `PP-OCRv5`、`PaddleOCR-VL-1.8` 等 | AI Studio 访问令牌（aistudio.baidu.com/usercenter/token），在设置里粘贴 |
 | 极速识别（ocr.space） | 默认引擎，开箱即用，中英混合识别（`chs`，Engine 2） | 无需配置，内置演示 Key `helloworld`（有频率限制，仅测试用）；可在设置里填自己申请的免费 Key |
-| 百度智能云 OCR | 高精度版 `accurate_basic`，与 PaddleOCR 同属百度的文字识别云服务，支持中英混合、自动检测方向 | 需在百度智能云控制台创建文字识别应用，填 API Key / Secret Key（免费额度见控制台） |
+| 百度智能云 OCR | 高精度版 `accurate_basic`，支持中英混合、自动检测方向 | 需在百度智能云控制台创建文字识别应用，填 API Key / Secret Key（免费额度见控制台） |
+
+### PaddleOCR 官方在线服务细节
+
+- 鉴权：`Authorization: Bearer <AI Studio 访问令牌>`（与 AI Studio 文档一致，无独立 API Key 产品）
+- 提交：`POST /api/v2/ocr/jobs`，multipart 字段 `model`、`optionalPayload`、`file`；返回 `data.jobId`
+- 轮询：`GET /api/v2/ocr/jobs/{jobId}`，`data.state`：`pending → running → done / failed`
+- 结果：`data.resultUrl.jsonUrl` 下载 JSONL（每行一页）；OCR 模型取 `result.ocrResults[].prunedResult.rec_texts`，文档解析模型回退取 `markdown.text`
+- 免费额度按官方文档：每模型每日 3000 页，超限 HTTP 429；错误码 401/403 令牌无效、413 过大、422 参数错、503 繁忙、504 超时（App 内已翻译成中文提示）
 
 密钥只保存在本机 App 私有存储（SharedPreferences），不写入日志、不上传到第三方；建议使用自己申请的个人 Key。
 
