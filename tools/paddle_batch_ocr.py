@@ -16,6 +16,7 @@ PaddleOCR 官方在线 —— 大文件（电子课本等）PC 端并发批处�
   python tools/paddle_batch_ocr.py --selftest               # 离线自测解析与拆分逻辑
 """
 import argparse
+import base64
 import concurrent.futures
 import hashlib
 import io
@@ -263,21 +264,27 @@ def collect_rec_texts(node, out):
             collect_rec_texts(v, out)
 
 
-def collect_markdown(node, out):
+def collect_markdown(node, out, images=None):
     if isinstance(node, dict):
         md = node.get("markdown")
         if isinstance(md, dict):
             t = md.get("text")
             if isinstance(t, str) and t.strip():
                 out.append(t)
+            if images is not None:
+                im = md.get("images")
+                if isinstance(im, dict):
+                    for k, v in im.items():
+                        if isinstance(k, str) and isinstance(v, str) and v.strip():
+                            images[k] = v.strip()
         for k, v in node.items():
             if k == "markdown":
                 continue
             if isinstance(v, (dict, list)):
-                collect_markdown(v, out)
+                collect_markdown(v, out, images)
     elif isinstance(node, list):
         for v in node:
-            collect_markdown(v, out)
+            collect_markdown(v, out, images)
 
 
 def page_text_from_result(obj):
@@ -288,6 +295,14 @@ def page_text_from_result(obj):
     md = []
     collect_markdown(obj, md)
     return "\n\n".join(s.strip("\n").strip() for s in md if s.strip())
+
+
+def page_images_from_result(obj):
+    """PaddleOCR-VL 的 result.layoutParsingResults[].markdown.images：{相对路径: 图片URL或dataURI}"""
+    md = []
+    imgs = {}
+    collect_markdown(obj, md, imgs)
+    return imgs
 
 
 def parse_jsonl(text):
@@ -308,6 +323,7 @@ def parse_jsonl(text):
 def strip_markdown(s):
     s = re.sub(r"<!--.*?-->", "", s, flags=re.S)
     s = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", s)
+    s = re.sub(r"<img\b[^>]*>", "", s, flags=re.I)
     s = re.sub(r"\n{3,}", "\n\n", s)
     return s.strip()
 
@@ -472,6 +488,39 @@ def fetch_jsonl(session, url):
     return with_retry(once, lambda *_: None)
 
 
+def safe_image_name(name):
+    name = re.sub(r"[^A-Za-z0-9._-]+", "_", name or "").strip("._")
+    return name or "image.jpg"
+
+
+def download_image(session, url, dest):
+    """下载 markdown.images 里的图片到本地（支持 https URL 与 data URI），已存在则跳过。"""
+    if dest.exists() and dest.stat().st_size > 0:
+        return True
+    dest.parent.mkdir(parents=True, exist_ok=True)
+
+    def once():
+        if url.startswith("data:"):
+            b64 = url.split(";base64,", 1)[1] if ";base64," in url else url.partition(",")[2]
+            return base64.b64decode(b64)
+        try:
+            r = session.get(url, timeout=(20, 120))
+        except (requests.ConnectionError, requests.Timeout) as e:
+            raise TransientError(f"下载图片连接异常：{e.__class__.__name__}")
+        if r.status_code >= 500:
+            raise TransientError(f"下载图片 HTTP {r.status_code}")
+        r.raise_for_status()
+        return r.content
+
+    data = with_retry(once, lambda *_: None)
+    if not data:
+        return False
+    tmp = dest.with_name(dest.name + ".tmp")
+    tmp.write_bytes(data)
+    os.replace(tmp, dest)
+    return True
+
+
 # ---------------------------------------------------------------- 单块处理
 
 
@@ -515,9 +564,29 @@ def process_chunk(state, token, model, chunk, out_dir, cfg, log):
         page_objs = parse_jsonl(fetch_jsonl(session, json_url))
         if len(page_objs) != len(pages):
             log(f"{tag} [警告] 返回 {len(page_objs)} 页，预期 {len(pages)} 页，按顺序对应，缺的留空")
+        imgs_dir = out_dir / "imgs"
+        imgs_ok = 0
+        imgs_total = 0
         for i, pg in enumerate(pages):
-            txt = page_text_from_result(page_objs[i]) if i < len(page_objs) else ""
+            obj = page_objs[i] if i < len(page_objs) else None
+            txt = page_text_from_result(obj) if obj is not None else ""
+            imgs = page_images_from_result(obj) if obj is not None else {}
+            imgs_total += len(imgs)
+            for rel, url in imgs.items():
+                new_name = f"p{pg:04d}_{safe_image_name(Path(rel).name)}"
+                try:
+                    ok = download_image(session, url, imgs_dir / new_name)
+                except Exception as e:
+                    log(f"{tag} [警告] 第 {pg} 页图片下载失败 {new_name}：{str(e)[:120]}")
+                    continue
+                if ok:
+                    imgs_ok += 1
+                    # 逐页文件在 pages/ 下，引用 ../imgs/；汇总 full.md 时再改回 imgs/
+                    txt = txt.replace(f'src="{rel}"', f'src="../imgs/{new_name}"')
+                    txt = txt.replace(f"src='{rel}'", f"src='../imgs/{new_name}'")
             (pages_dir / f"p{pg:04d}.md").write_text(txt, encoding="utf-8")
+        if imgs_total:
+            log(f"{tag} 图片本地化 {imgs_ok}/{imgs_total} 张")
     except (AuthError, QuotaError):
         raise
     except Exception as e:
@@ -534,6 +603,7 @@ def process_chunk(state, token, model, chunk, out_dir, cfg, log):
             "state": "done",
             "job_id": job_id,
             "pages_done": len(pages),
+            "images_done": imgs_ok,
             "elapsed_sec": round(time.time() - t0, 1),
         })
         state.data["chunks"][key].pop("error", None)
@@ -553,6 +623,8 @@ def assemble(out_dir, selected_pages, meta):
         f = pages_dir / f"p{pg:04d}.md"
         t = f.read_text(encoding="utf-8").strip() if f.exists() else ""
         if t:
+            # 逐页 md 引用 ../imgs/，汇总到输出根目录的 full.md 时改回 imgs/
+            t = t.replace('src="../imgs/', 'src="imgs/').replace("src='../imgs/", "src='imgs/")
             blocks.append(f"<!-- page {pg} -->\n\n{t}")
         else:
             missing.append(pg)
@@ -564,7 +636,7 @@ def assemble(out_dir, selected_pages, meta):
     (out_dir / "full.txt").write_text(strip_markdown("\n\n---\n\n".join(plain_parts)) + "\n", encoding="utf-8")
     meta["pages_with_text"] = len(blocks)
     meta["missing_pages"] = missing
-    meta["out_files"] = ["full.md", "full.txt", "meta.json", "pages/pNNNN.md"]
+    meta["out_files"] = ["full.md", "full.txt", "meta.json", "pages/pNNNN.md", "imgs/（若有图）"]
     (out_dir / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
@@ -572,19 +644,24 @@ def assemble(out_dir, selected_pages, meta):
 
 
 def run_selftest():
-    vl = json.dumps({"result": {"layoutParsingResults": [{"markdown": {"text": "# 第一章 函数\n\n公式 $a^2+b^2=c^2$", "images": {}}, "outputImages": {}}], "dataInfo": {"width": 100, "height": 200}}})
+    vl = json.dumps({"result": {"layoutParsingResults": [{"markdown": {"text": "# 第一章 函数\n\n公式 $a^2+b^2=c^2$\n\n<img src=\"imgs/fig1.jpg\" />", "images": {"imgs/fig1.jpg": "https://example.com/fig1.jpg", "imgs/fig2.jpg": "data:image/png;base64,iVBORw0KGgo="}}, "outputImages": {}}], "dataInfo": {"width": 100, "height": 200}}})
     pp_dict = json.dumps({"result": {"ocrResults": [{"prunedResult": {"rec_texts": ["华南理工大学", "自动化科学与工程学院"], "rec_scores": [0.99, 0.98]}, "ocrImage": "https://x/y.jpg"}], "dataInfo": {"type": "pdf"}}})
     pp_str = json.dumps({"result": {"ocrResults": [{"prunedResult": json.dumps({"rec_texts": ["第一行", "第二行"]})}]}})
     pages = parse_jsonl(vl + "\n" + pp_dict + "\n" + pp_str + "\n")
     assert len(pages) == 3, len(pages)
     t1 = page_text_from_result(pages[0])
     assert t1.startswith("# 第一章 函数") and "$a^2+b^2=c^2$" in t1, t1
+    imgs = page_images_from_result(pages[0])
+    assert list(imgs.keys()) == ["imgs/fig1.jpg", "imgs/fig2.jpg"], imgs
+    assert page_images_from_result(pages[1]) == {}, "PP-OCR 结果不应有图"
     t2 = page_text_from_result(pages[1])
     assert t2 == "华南理工大学\n自动化科学与工程学院", repr(t2)
     t3 = page_text_from_result(pages[2])
     assert t3 == "第一行\n第二行", repr(t3)
     assert parse_pages("1-3,5", 10) == [1, 2, 3, 5]
     assert parse_pages(None, 3) == [1, 2, 3]
+    assert safe_image_name("img_in_image_box_4_618.jpg") == "img_in_image_box_4_618.jpg"
+    assert safe_image_name("..\\a b/c?.jpg") == "a_b_c_.jpg", safe_image_name("..\\a b/c?.jpg")
 
     # 用 PIL 生成 5 页 PDF 验证拆分与结果编排
     try:
@@ -612,9 +689,13 @@ def run_selftest():
             (out / "pages").mkdir(parents=True)
             for pg in (1, 2, 3):
                 (out / "pages" / f"p{pg:04d}.md").write_text(f"第{pg}页内容", encoding="utf-8")
+            (out / "pages" / "p0002.md").write_text('第2页 <img src="../imgs/p0002_fig.jpg" />', encoding="utf-8")
             assemble(out, [1, 2, 3, 4], {"input": "t.pdf"})
             md = (out / "full.md").read_text(encoding="utf-8")
             assert "<!-- page 3 -->" in md and "第3页内容" in md
+            assert 'src="imgs/p0002_fig.jpg"' in md, "full.md 应把 ../imgs/ 改成 imgs/"
+            txt = (out / "full.txt").read_text(encoding="utf-8")
+            assert "<img" not in txt, txt
             meta = json.loads((out / "meta.json").read_text(encoding="utf-8"))
             assert meta["missing_pages"] == [4] and meta["pages_with_text"] == 3, meta
     except ImportError:
