@@ -305,6 +305,23 @@ def page_images_from_result(obj):
     return imgs
 
 
+def expand_result_pages(res):
+    """
+    官方 JSONL 每行可能装多页：实测 PDF 每行 4 页，result.layoutParsingResults 是一个 4 项数组
+    （dataInfo.numPages=4，每项一页，各带自己的 markdown/images）。这里拆成每页一个对象。
+    PP-OCR 系列同理按 result.ocrResults 的每项拆页。
+    """
+    if not isinstance(res, dict):
+        return [res]
+    lpr = res.get("layoutParsingResults")
+    if isinstance(lpr, list) and len(lpr) > 1:
+        return [{"layoutParsingResults": [it], "dataInfo": res.get("dataInfo")} for it in lpr]
+    ocr = res.get("ocrResults")
+    if isinstance(ocr, list) and len(ocr) > 1:
+        return [{"ocrResults": [it], "dataInfo": res.get("dataInfo")} for it in ocr]
+    return [res]
+
+
 def parse_jsonl(text):
     pages = []
     for line in text.splitlines():
@@ -316,7 +333,7 @@ def parse_jsonl(text):
         except Exception:
             continue
         res = obj.get("result", obj) if isinstance(obj, dict) else obj
-        pages.append(res)
+        pages.extend(expand_result_pages(res))
     return pages
 
 
@@ -644,19 +661,26 @@ def assemble(out_dir, selected_pages, meta):
 
 
 def run_selftest():
-    vl = json.dumps({"result": {"layoutParsingResults": [{"markdown": {"text": "# 第一章 函数\n\n公式 $a^2+b^2=c^2$\n\n<img src=\"imgs/fig1.jpg\" />", "images": {"imgs/fig1.jpg": "https://example.com/fig1.jpg", "imgs/fig2.jpg": "data:image/png;base64,iVBORw0KGgo="}}, "outputImages": {}}], "dataInfo": {"width": 100, "height": 200}}})
+    # 一行两页（模拟官方 PDF 每行多页：layoutParsingResults 数组每项一页）
+    vl = json.dumps({"result": {"layoutParsingResults": [
+        {"markdown": {"text": "# 第一章 函数\n\n公式 $a^2+b^2=c^2$\n\n<img src=\"imgs/fig1.jpg\" />", "images": {"imgs/fig1.jpg": "https://example.com/fig1.jpg", "imgs/fig2.jpg": "data:image/png;base64,iVBORw0KGgo="}}, "outputImages": {}},
+        {"markdown": {"text": "# 第二章 极限\n\n第二页内容", "images": {"imgs/fig3.jpg": "https://example.com/fig3.jpg"}}, "outputImages": {}},
+    ], "dataInfo": {"numPages": 2, "width": 100, "height": 200}}})
     pp_dict = json.dumps({"result": {"ocrResults": [{"prunedResult": {"rec_texts": ["华南理工大学", "自动化科学与工程学院"], "rec_scores": [0.99, 0.98]}, "ocrImage": "https://x/y.jpg"}], "dataInfo": {"type": "pdf"}}})
     pp_str = json.dumps({"result": {"ocrResults": [{"prunedResult": json.dumps({"rec_texts": ["第一行", "第二行"]})}]}})
     pages = parse_jsonl(vl + "\n" + pp_dict + "\n" + pp_str + "\n")
-    assert len(pages) == 3, len(pages)
+    assert len(pages) == 4, len(pages)
     t1 = page_text_from_result(pages[0])
     assert t1.startswith("# 第一章 函数") and "$a^2+b^2=c^2$" in t1, t1
     imgs = page_images_from_result(pages[0])
     assert list(imgs.keys()) == ["imgs/fig1.jpg", "imgs/fig2.jpg"], imgs
-    assert page_images_from_result(pages[1]) == {}, "PP-OCR 结果不应有图"
-    t2 = page_text_from_result(pages[1])
+    t1b = page_text_from_result(pages[1])
+    assert t1b.startswith("# 第二章 极限"), t1b
+    assert list(page_images_from_result(pages[1]).keys()) == ["imgs/fig3.jpg"]
+    assert page_images_from_result(pages[2]) == {}, "PP-OCR 结果不应有图"
+    t2 = page_text_from_result(pages[2])
     assert t2 == "华南理工大学\n自动化科学与工程学院", repr(t2)
-    t3 = page_text_from_result(pages[2])
+    t3 = page_text_from_result(pages[3])
     assert t3 == "第一行\n第二行", repr(t3)
     assert parse_pages("1-3,5", 10) == [1, 2, 3, 5]
     assert parse_pages(None, 3) == [1, 2, 3]

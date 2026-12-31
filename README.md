@@ -89,7 +89,8 @@ python tools/paddle_batch_ocr.py --selftest           # 离线自测
 - 拆块：单文件 ≤ `--chunk-mb`(40MB) 且 ≤ `--chunk-pages`(200 页)；图片目录按 1 图 1 任务
 - 并发：`--workers` 个任务同时在飞（默认 4）；HTTP 503/504/断连自动指数退避重试；429 额度用尽则优雅停下（已拿到的页仍会编排）
 - 断点续跑：`state.json` 记录每块 jobId 与状态；重跑同命令时已完成块跳过、已提交块继续轮询、失败块重新提交
-- 产出：`out/<名>/pages/pNNNN.md`（逐页）、`full.md`（带 `<!-- page N -->` 锚点）、`full.txt`（去 Markdown 标记的纯文本）、`meta.json`（页数、缺失页、失败块、耗时）
+- 产出：`out/<名>/pages/pNNNN.md`（逐页）、`full.md`（带 `<!-- page N -->` 锚点）、`full.txt`（去 Markdown 标记的纯文本）、`meta.json`（页数、缺失页、失败块、耗时）、`imgs/`（PaddleOCR-VL 输出的插图，自动下载到本地：逐页 md 引用 `../imgs/`，`full.md` 引用 `imgs/`）
+- 实测（490 页《临床医技学》）：官方 JSONL 一行最多装 4 页，`result.layoutParsingResults` 每项一页（`dataInfo.numPages=4`），脚本已按该结构拆页；6 块 4 并发约 6 分钟，914 张图全部本地化；源 PDF 中内容流为空的空白页输出空 md 并记入 `missing_pages`
 - 配额：每模型每日约 3000 页，超了用 `--pages` 分批、次日重跑自动续
 
 ## 结构
