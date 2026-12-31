@@ -62,6 +62,27 @@ gradle :app:assembleRelease
 # 产物：app/build/outputs/apk/release/app-release.apk
 ```
 
+## 一键工作流：PDF → OCR → 重排 PDF（固定工作流）
+
+发来一个文档，产出：`out/<书名>/<书名>_重排.pdf`（A4 排版、保留标题层级/插图/公式/表格，带封面与每页“原书 p.N”标记）。
+
+```bash
+pip install -r tools/requirements.txt        # requests / pypdf / pillow / markdown / pymupdf
+# 令牌：~/.paddleocr/token.txt（一行，仅本机）或环境变量 PADDLEOCR_ACCESS_TOKEN
+
+python tools/book_to_pdf.py 课本.pdf --title "书名（第2版）" --workers 4
+# 流程：PDF/图片 → paddle_batch_ocr.py（拆块并发识别、图片本地化）→ make_reprint_pdf.py（Markdown→HTML→Chrome 无头打印 A4 PDF）
+# 中途失败/额度用尽：重跑同一条命令即可续跑；也可拆开跑：
+python tools/paddle_batch_ocr.py 课本.pdf -o out/课本 --workers 4
+python tools/make_reprint_pdf.py out/课本 --title "书名"        # → out/课本/书名_重排.pdf
+```
+
+`make_reprint_pdf.py` 说明：
+- 依赖本机 Chrome 或 Edge（无头模式）打印，MathJax 用仓库里的 `tools/vendor/tex-svg.js`（本地，不联网）；可用 `--browser` / `CHROME_PATH` 指定浏览器
+- 连续流式排版（默认）；`--page-breaks` 每个原书页另起一页；`--pages 1-30` 只排部分页调试
+- 封面自动读 `meta.json`（原文件名、页数、模型）；输出 PDF 文字可搜索可复制，公式以 SVG 矢量嵌入
+- 实测：《临床医技学》490 页 → 6 块 4 并发约 6 分钟识别 + 8.6 秒排版 → 498 页 / 50 MB PDF
+
 ## 大文件 / 电子课本批量识别
 
 两种方式，任选：
@@ -103,6 +124,9 @@ app/src/main/java/xyz/zjl/pocketocr/
   BatchEngine.java    批量引擎：PDF 逐页渲染、并发调度、轮询、续跑、持久化、编排
   BatchService.java   前台服务：通知栏进度 + 后台持续运行
 tools/
-  paddle_batch_ocr.py PC 端大文件并发批处理（拆 PDF、并发任务、断点续跑、重新编排）
+  book_to_pdf.py       一键工作流：PDF/图片 → 批量 OCR → 重排 PDF
+  paddle_batch_ocr.py  PC 端大文件并发批处理（拆 PDF、并发任务、断点续跑、重新编排、图片本地化）
+  make_reprint_pdf.py  把 out 目录重排成 A4 PDF（Markdown→HTML→Chrome 无头打印，MathJax 本地渲染公式）
+  vendor/tex-svg.js    MathJax 3（tex-svg，本地公式渲染，不联网）
   requirements.txt
 ```
