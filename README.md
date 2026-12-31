@@ -24,10 +24,12 @@
 
 ## 功能
 
-- 拍照（系统相机，不申请相机权限）、相册选图（SAF，不申请存储权限）
-- 从微信 / 相册等其他 App 分享图片到本 App
-- 自动处理 EXIF 方向；上传前压缩至最长边 1600–2000 px、JPEG 体积不超过约 0.9–1.9 MB
-- 识别结果可选中、复制、分享；单张图片请求，不做批量
+- 单张识别：拍照（系统相机，不申请相机权限）、相册选图（SAF，不申请存储权限）、从其他 App 分享图片进来；自动处理 EXIF 方向；上传前压缩至最长边 1600–2000 px；结果可选中、复制、分享
+- **批量识别（手机端大文件）**：主界面右上角「批量」进入，选整本 PDF 电子课本或多张图片；在手机上用系统自带 `PdfRenderer` 逐页渲染成 JPEG（2000 px 长边、不超过约 1.5 MB，无任何第三方库），**每页一个任务**并发提交到 PaddleOCR 官方在线服务；自动轮询、下载 JSONL、写逐页 `pages/pNNNN.md`，全部结束后拼成 `full.md` / `full.txt` / `meta.json`，一键分享导出
+  - 并发数在「设置 → 批量并发数」调（1–8，默认 4），模型在选文件时选（`PaddleOCR-VL-1.8` 推荐课本，`PP-OCRv6` / `PP-OCRv5` 纯文字）
+  - 前台服务 + 通知栏进度：锁屏、切后台继续跑；`START_STICKY` + `task.json` 持久化每页状态（未提交 / jobId / 完成 / 失败），App 被杀后重开会自动续跑，已提交的页继续轮询同一个 jobId 不重复消耗额度
+  - 每页可暂停 / 继续 / 重试失败页；遇到 429 额度用尽或 401 令牌失效自动暂停并提示，已完成的页保留；删除任务会停掉该任务的在飞处理并清理本地文件
+  - 也可从文件管理器「分享 → 掌上OCR」把 PDF 直接送进批量识别
 
 ## 构建
 
@@ -41,9 +43,18 @@ gradle :app:assembleDebug
 # 产物：app/build/outputs/apk/debug/app-debug.apk
 ```
 
-## 大文件 / 电子课本批量识别（PC 端并发，不用手机挂着）
+## 大文件 / 电子课本批量识别
 
-`tools/paddle_batch_ocr.py`：把 PDF/图片目录在电脑上拆块 → 并发提交 PaddleOCR 官方在线任务 → 轮询 → 下载 JSONL → 重新编排。
+两种方式，任选：
+
+1. **手机 App 内「批量」**（v1.2.0+）：手机上直接拆页、并发提交、轮询、取回、拼回 `full.md`，带断点续跑和通知栏进度，不用电脑
+2. **PC 端脚本**（适合超大文件 / 批量多本书）：`tools/paddle_batch_ocr.py` 把 PDF/图片目录在电脑上拆块 → 并发提交 → 轮询 → 下载 JSONL → 重新编排
+
+### 手机端（App）
+
+主界面右上角「批量」→ 选 PDF / 多张图片 → 选模型 → 开始。细节见上面「功能」。任务数据在 App 私有目录 `files/batch/<任务ID>/`：`task.json`（逐页状态）、`source.pdf`、`pages/pNNNN.md`、`full.md`、`full.txt`、`meta.json`。
+
+### PC 端（脚本）
 
 ```bash
 pip install -r tools/requirements.txt        # requests / pypdf / pillow
@@ -66,8 +77,11 @@ python tools/paddle_batch_ocr.py --selftest           # 离线自测
 
 ```
 app/src/main/java/xyz/zjl/pocketocr/
-  MainActivity.java   界面与交互（纯代码构建界面）
-  OcrClient.java      PaddleOCR 官方在线 / ocr.space / 百度 OCR 的 HTTP 调用与图片压缩
+  MainActivity.java   单张识别界面（纯代码构建界面）+ 设置
+  OcrClient.java      各在线 OCR 的 HTTP 调用、Paddle 异步任务接口与图片压缩
+  BatchActivity.java  批量识别界面（选 PDF/多图、任务列表、进度、导出）
+  BatchEngine.java    批量引擎：PDF 逐页渲染、并发调度、轮询、续跑、持久化、编排
+  BatchService.java   前台服务：通知栏进度 + 后台持续运行
 tools/
   paddle_batch_ocr.py PC 端大文件并发批处理（拆 PDF、并发任务、断点续跑、重新编排）
   requirements.txt

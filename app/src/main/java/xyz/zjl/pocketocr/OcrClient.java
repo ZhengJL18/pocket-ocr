@@ -18,6 +18,7 @@ import java.net.URL;
 import java.net.URLEncoder;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 
 /**
  * 在线 OCR 客户端：ocr.space（默认，开箱即用）与百度智能云文字识别（高精度，PaddleOCR 同源云服务）。
@@ -40,6 +41,21 @@ final class OcrClient {
 
     private static final int CONNECT_TIMEOUT_MS = 20000;
     private static final int READ_TIMEOUT_MS = 90000;
+
+    /**
+     * 带分类的 HTTP/接口异常：kind 取值 auth / quota / toolarge / bad / notfound / transient / pollfail / submitfail。
+     * 继承 IOException，老的调用方无需改动。
+     */
+    static final class ApiException extends IOException {
+        final int http;
+        final String kind;
+
+        ApiException(int http, String kind, String msg) {
+            super(msg);
+            this.http = http;
+            this.kind = kind;
+        }
+    }
 
     static String recognize(Bitmap bmp, String engine, SharedPreferences prefs) throws Exception {
         if (ENGINE_PADDLE.equals(engine)) {
@@ -145,24 +161,7 @@ final class OcrClient {
      * PaddleOCR-VL 等文档解析模型：result.layoutParsingResults[].markdown.text。
      */
     private static String extractPaddleText(String jsonl) {
-        List<JSONObject> pages = new ArrayList<>();
-        for (String line : jsonl.split("\n")) {
-            String t = line.trim();
-            if (t.isEmpty()) {
-                continue;
-            }
-            try {
-                JSONObject obj = new JSONObject(t);
-                Object res = obj.opt("result");
-                if (res instanceof JSONObject) {
-                    pages.add((JSONObject) res);
-                } else {
-                    pages.add(obj);
-                }
-            } catch (Exception ignore) {
-                // 跳过无法解析的行
-            }
-        }
+        List<JSONObject> pages = parseJsonlPages(jsonl);
         List<String> texts = new ArrayList<>();
         for (JSONObject page : pages) {
             collectRecTexts(page, texts);
@@ -184,6 +183,28 @@ final class OcrClient {
             sb.append(v);
         }
         return sb.toString();
+    }
+
+    private static List<JSONObject> parseJsonlPages(String jsonl) {
+        List<JSONObject> pages = new ArrayList<>();
+        for (String line : jsonl.split("\n")) {
+            String t = line.trim();
+            if (t.isEmpty()) {
+                continue;
+            }
+            try {
+                JSONObject obj = new JSONObject(t);
+                Object res = obj.opt("result");
+                if (res instanceof JSONObject) {
+                    pages.add((JSONObject) res);
+                } else {
+                    pages.add(obj);
+                }
+            } catch (Exception ignore) {
+                // 跳过无法解析的行
+            }
+        }
+        return pages;
     }
 
     private static void collectRecTexts(Object node, List<String> out) {
@@ -259,6 +280,177 @@ final class OcrClient {
                 collectMarkdown(a.opt(i), out);
             }
         }
+    }
+
+    // ---------------------------------------------------------------- PaddleOCR 批量任务用的拆解接口
+
+    static String paddleToken(SharedPreferences prefs) throws IOException {
+        String token = prefs.getString("paddle_token", "").trim();
+        if (token.isEmpty()) {
+            throw new ApiException(0, "auth", "未填写 AI Studio 访问令牌，请先在「设置」中填写");
+        }
+        return token;
+    }
+
+    static String optionalPayloadFor(String model) {
+        String m = model == null ? "" : model.toUpperCase(Locale.US);
+        if (m.contains("VL") || m.contains("STRUCTURE")) {
+            return "{\"useDocOrientationClassify\":false,\"useDocUnwarping\":false,\"useChartRecognition\":false}";
+        }
+        return "{\"useDocOrientationClassify\":false,\"useDocUnwarping\":false,\"useTextlineOrientation\":false}";
+    }
+
+    /** 提交单个异步任务（一张图片 = 一页），返回 jobId。 */
+    static String paddleSubmit(String token, String model, String fileName, String mime, byte[] fileBytes) throws IOException {
+        String resp;
+        try {
+            resp = postMultipart(
+                    PADDLE_JOB_URL,
+                    "Bearer " + token,
+                    new String[][]{
+                            {"model", model},
+                            {"optionalPayload", optionalPayloadFor(model)}
+                    },
+                    "file", fileName, mime, fileBytes);
+        } catch (IOException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new IOException("提交任务失败：" + describe(e));
+        }
+        JSONObject root;
+        try {
+            root = new JSONObject(resp);
+        } catch (Exception e) {
+            throw new IOException("提交任务返回不是 JSON：" + snippet(resp));
+        }
+        int code = root.optInt("code", 0);
+        if (code != 0) {
+            throw new ApiException(200, "submitfail", "提交任务失败：" + paddleMsg(root));
+        }
+        JSONObject data = root.optJSONObject("data");
+        String jobId = data == null ? "" : data.optString("jobId", "");
+        if (jobId.isEmpty()) {
+            throw new ApiException(200, "submitfail", "提交任务成功但未返回任务 ID");
+        }
+        return jobId;
+    }
+
+    static final class JobStatus {
+        String state = "";
+        String jsonUrl = "";
+        String errorMsg = "";
+        int extracted = 0;
+        int total = 0;
+    }
+
+    /** 查询任务状态：pending / running / done / failed。 */
+    static JobStatus paddleJobStatus(String token, String jobId) throws IOException {
+        String poll;
+        try {
+            poll = httpGet(PADDLE_JOB_URL + "/" + urlEncode(jobId), "Bearer " + token);
+        } catch (IOException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new IOException("查询任务失败：" + describe(e));
+        }
+        JSONObject root;
+        try {
+            root = new JSONObject(poll);
+        } catch (Exception e) {
+            throw new IOException("查询任务返回不是 JSON：" + snippet(poll));
+        }
+        int code = root.optInt("code", 0);
+        if (code != 0) {
+            throw new ApiException(200, "pollfail", "查询任务失败：" + paddleMsg(root));
+        }
+        JSONObject data = root.optJSONObject("data");
+        if (data == null) {
+            throw new ApiException(200, "pollfail", "查询任务返回异常");
+        }
+        JobStatus st = new JobStatus();
+        st.state = data.optString("state", "");
+        JSONObject ru = data.optJSONObject("resultUrl");
+        if (ru != null) {
+            st.jsonUrl = ru.optString("jsonUrl", "");
+        }
+        st.errorMsg = data.optString("errorMsg", "");
+        JSONObject prog = data.optJSONObject("extractProgress");
+        if (prog != null) {
+            st.extracted = prog.optInt("extractedPages", 0);
+            st.total = prog.optInt("totalPages", 0);
+        }
+        return st;
+    }
+
+    /** 下载结果 JSONL（不需要鉴权头）。 */
+    static String paddleDownload(String url) throws IOException {
+        try {
+            return httpGet(url, null);
+        } catch (IOException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new IOException("下载结果失败：" + describe(e));
+        }
+    }
+
+    /**
+     * 提取一页的文本（按 Markdown 保留段落）。优先取 PP-OCR 的 rec_texts，没有则取布局解析的 markdown.text。
+     * 若返回内容非空但没有任何一行能解析成 JSON，返回 null（调用方按临时错误重试）。
+     */
+    static String extractPaddlePageMd(String jsonl) {
+        List<JSONObject> pages = parseJsonlPages(jsonl);
+        if (pages.isEmpty()) {
+            if (jsonl != null && jsonl.trim().length() > 0) {
+                return null;
+            }
+            return "";
+        }
+        List<String> rec = new ArrayList<>();
+        for (JSONObject page : pages) {
+            collectRecTexts(page, rec);
+        }
+        StringBuilder sb = new StringBuilder();
+        for (String s : rec) {
+            String v = s == null ? "" : s.trim();
+            if (v.isEmpty()) {
+                continue;
+            }
+            if (sb.length() > 0) {
+                sb.append('\n');
+            }
+            sb.append(v);
+        }
+        if (sb.length() > 0) {
+            return sb.toString();
+        }
+        List<String> md = new ArrayList<>();
+        for (JSONObject page : pages) {
+            collectMarkdown(page, md);
+        }
+        StringBuilder m = new StringBuilder();
+        for (String s : md) {
+            String v = s == null ? "" : s.trim();
+            if (v.isEmpty()) {
+                continue;
+            }
+            if (m.length() > 0) {
+                m.append("\n\n");
+            }
+            m.append(v);
+        }
+        return m.toString();
+    }
+
+    private static String snippet(String s) {
+        if (s == null) {
+            return "";
+        }
+        return s.length() > 200 ? s.substring(0, 200) : s;
+    }
+
+    private static String describe(Exception e) {
+        String msg = e.getMessage();
+        return msg == null || msg.isEmpty() ? e.getClass().getSimpleName() : msg;
     }
 
     // ---------------------------------------------------------------- ocr.space
@@ -525,24 +717,24 @@ final class OcrClient {
         if (code < 200 || code >= 300) {
             String snippet = text.length() > 240 ? text.substring(0, 240) : text;
             if (code == 401 || code == 403) {
-                throw new IOException("鉴权失败（HTTP " + code + "）：访问令牌无效或无权限");
+                throw new ApiException(code, "auth", "鉴权失败（HTTP " + code + "）：访问令牌无效或无权限");
             }
             if (code == 429) {
-                throw new IOException("请求被限流或今日免费额度已用完（HTTP 429）");
+                throw new ApiException(code, "quota", "请求被限流或今日免费额度已用完（HTTP 429）");
             }
             if (code == 413) {
-                throw new IOException("文件太大（HTTP 413）");
+                throw new ApiException(code, "toolarge", "文件太大（HTTP 413）");
             }
             if (code == 422) {
-                throw new IOException("请求参数错误（HTTP 422）" + (snippet.isEmpty() ? "" : "：" + snippet));
+                throw new ApiException(code, "bad", "请求参数错误（HTTP 422）" + (snippet.isEmpty() ? "" : "：" + snippet));
             }
-            if (code == 503) {
-                throw new IOException("服务繁忙，请稍后再试（HTTP 503）");
+            if (code == 404) {
+                throw new ApiException(code, "notfound", "任务不存在或已过期（HTTP 404）");
             }
-            if (code == 504) {
-                throw new IOException("服务处理超时（HTTP 504），请稍后再试");
+            if (code >= 500) {
+                throw new ApiException(code, "transient", "服务繁忙或处理超时（HTTP " + code + "），请稍后再试");
             }
-            throw new IOException("HTTP " + code + (snippet.isEmpty() ? "" : "：" + snippet));
+            throw new ApiException(code, "bad", "HTTP " + code + (snippet.isEmpty() ? "" : "：" + snippet));
         }
         return text;
     }

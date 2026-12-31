@@ -42,9 +42,8 @@ jobs:
         with:
           name: 掌上OCR ${{ github.ref_name }}
           body: |
-            在线 OCR 安卓客户端（约 1 MB）
-            - 拍照 / 相册 / 其他 App 分享图片导入
-            - 引擎 1：ocr.space 极速识别，演示 Key 开箱即用
-            - 引擎 2：百度智能云 OCR 高精度（填自己的 AK/SK）
-            - 结果可复制、分享、直接选中
+            在线 OCR 安卓客户端（约 1–2 MB）
+            - 单张：拍照 / 相册 / 其他 App 分享图片导入，结果可复制、分享、直接选中
+            - 引擎：PaddleOCR 官方在线（AI Studio 访问令牌）/ ocr.space 极速识别 / 百度智能云 OCR
+            - 批量（v1.2.0+）：选整本 PDF 电子课本或多张图片，手机本地逐页渲染拆块、多路并发提交、断点续跑、通知栏进度、拼回 full.md / full.txt / meta.json 并导出
           files: app/build/outputs/apk/debug/app-debug.apk

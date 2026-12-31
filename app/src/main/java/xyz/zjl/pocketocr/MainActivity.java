@@ -84,6 +84,10 @@ public class MainActivity extends Activity {
         setContentView(buildUi());
         handleIncoming(getIntent());
         updateStatusIdle();
+        // 如果上次有没跑完的批量任务，打开 App 时自动接着跑（锁屏/后台由前台服务保证）
+        if (BatchEngine.get(this).hasRunnableWork()) {
+            BatchService.start(this);
+        }
     }
 
     @Override
@@ -117,6 +121,9 @@ public class MainActivity extends Activity {
         title.setTextColor(C_TEXT);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         header.addView(title, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView btnBatch = makeTextButton("批量");
+        btnBatch.setOnClickListener(v -> startActivity(new Intent(MainActivity.this, BatchActivity.class)));
+        header.addView(btnBatch, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(36)));
         TextView btnSettings = makeTextButton("设置");
         btnSettings.setOnClickListener(v -> showSettings());
         header.addView(btnSettings, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(36)));
@@ -674,8 +681,12 @@ public class MainActivity extends Activity {
         etPaddleModel.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
         box.addView(etPaddleModel);
 
-        box.addView(fieldLabel("ocr.space API Key（留空则用演示 Key，有频率限制仅供测试；免费个人 Key 在 ocr.space/ocrapi/freekey 申请）"));
-        EditText etKey = makeField(prefs.getString("ocrspace_key", ""), "留空 = 演示 Key", false);
+        box.addView(fieldLabel("批量并发数（1–8，默认 4；每次开始/继续批量任务时生效，数值太大容易被服务限流）"));
+        EditText etWorkers = makeField(prefs.getString("batch_workers", "4"), "4", false);
+        etWorkers.setInputType(InputType.TYPE_CLASS_NUMBER);
+        box.addView(etWorkers);
+
+        box.addView(fieldLabel("ocr.space API Key（留空则用演示 Key，有频率限制仅供测试；免费个人 Key 在 ocr.space/ocrapi/freekey 申请）"));        EditText etKey = makeField(prefs.getString("ocrspace_key", ""), "留空 = 演示 Key", false);
         etKey.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
         box.addView(etKey);
 
@@ -701,10 +712,23 @@ public class MainActivity extends Activity {
                     if (model.isEmpty()) {
                         model = "PP-OCRv6";
                     }
+                    int workers;
+                    try {
+                        workers = Integer.parseInt(etWorkers.getText().toString().trim());
+                    } catch (Exception ex) {
+                        workers = 4;
+                    }
+                    if (workers < 1) {
+                        workers = 1;
+                    }
+                    if (workers > 8) {
+                        workers = 8;
+                    }
                     prefs.edit()
                             .putString("engine", engine)
                             .putString("paddle_token", etPaddleToken.getText().toString().trim())
                             .putString("paddle_model", model)
+                            .putString("batch_workers", String.valueOf(workers))
                             .putString("ocrspace_key", etKey.getText().toString().trim())
                             .putString("baidu_ak", etAk.getText().toString().trim())
                             .putString("baidu_sk", etSk.getText().toString().trim())
